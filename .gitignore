@@ -1,0 +1,21 @@
+# Environments
+.env
+.envrc
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Python cache files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# csv and log files
+*.csv
+*.log
+*.lp
+*.png
+.Rproj.user
