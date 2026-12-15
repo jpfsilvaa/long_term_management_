@@ -4,6 +4,7 @@ from typing import Dict, Any
 
 from common.config import load_config
 from common.logging import get_logger
+from common.timing import measure_module, save_module_timings
 
 import time
 
@@ -25,7 +26,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Long-term management orchestrator")
     parser.add_argument(
 		"--modules",
-		nargs="*",
+			nargs="+",
+			choices=["queue_policy", "overtime", "preprocessing_blocks", "ot_scheduling",
+			         "long_term", "long_run", "baseline_run"],
 		default=["queue_policy", "overtime", "preprocessing_blocks"],
 		help="Modules to run (default: queue_policy overtime preprocessing_blocks)",
 	)
@@ -75,26 +78,26 @@ def run_processing_modules(selected: list[str], config: Dict[str, Any], project_
     logger = get_logger("orchestrator")
     elapsed_time_df = pd.DataFrame(columns=["module", "elapsed_time_seconds"])
     
-    start_time_overall = time.time()
+    start_time_overall = time.perf_counter()
     results = {}
     for module in selected:
         if module == "queue_policy":
             logger.info(f"Running {module} module")
-            start_time = time.time()
+            start_time = time.perf_counter()
             results[module] = run_queue_policy(config.get(module, {}), project_root)
-            elapsed_time = time.time() - start_time
+            elapsed_time = time.perf_counter() - start_time
             logger.info(f"{module} module completed in %.2f seconds", elapsed_time)
-            elapsed_time_df = elapsed_time_df._append({"module": module, "elapsed_time_seconds": elapsed_time}, ignore_index=True)
+            elapsed_time_df = pd.concat([elapsed_time_df, pd.DataFrame([{"module": module, "elapsed_time_seconds": elapsed_time}])], ignore_index=True)
         elif module == "overtime":
             logger.info(f"Running {module} module")
-            start_time = time.time()
+            start_time = time.perf_counter()
             results[module] = run_overtime_management(config.get(module, {}), project_root)
-            elapsed_time = time.time() - start_time
+            elapsed_time = time.perf_counter() - start_time
             logger.info(f"{module} module completed in %.2f seconds", elapsed_time)
-            elapsed_time_df = elapsed_time_df._append({"module": module, "elapsed_time_seconds": elapsed_time}, ignore_index=True)
+            elapsed_time_df = pd.concat([elapsed_time_df, pd.DataFrame([{"module": module, "elapsed_time_seconds": elapsed_time}])], ignore_index=True)
         elif module == "preprocessing_blocks":
             logger.info(f"Running {module} module")
-            start_time = time.time()
+            start_time = time.perf_counter()
             
             if "queue_policy" not in results:
                 logger.warning("queue_policy results not found; checking if input file was generated...")
@@ -115,34 +118,34 @@ def run_processing_modules(selected: list[str], config: Dict[str, Any], project_
                     results["overtime"] = read_overtime_results(project_root)
                     
             results[module] = run_preprocessing_blocks(config.get(module, {}), project_root, results)
-            elapsed_time = time.time() - start_time
+            elapsed_time = time.perf_counter() - start_time
             logger.info(f"{module} module completed in %.2f seconds", elapsed_time)
-            elapsed_time_df = elapsed_time_df._append({"module": module, "elapsed_time_seconds": elapsed_time}, ignore_index=True)
+            elapsed_time_df = pd.concat([elapsed_time_df, pd.DataFrame([{"module": module, "elapsed_time_seconds": elapsed_time}])], ignore_index=True)
         elif module == "ot_scheduling":
             logger.info(f"Running {module} module")
-            start_time = time.time()
+            start_time = time.perf_counter()
             
             if not ot_scheduling_input_exists(project_root):
                 raise ValueError("To run ot_scheduling module, it requires preprocessing_blocks results first.")
             
             results[module] = run_ot_scheduling(config.get(module, {}), project_root)
-            elapsed_time = time.time() - start_time
+            elapsed_time = time.perf_counter() - start_time
             logger.info(f"{module} module completed in %.2f seconds", elapsed_time)
-            elapsed_time_df = elapsed_time_df._append({"module": module, "elapsed_time_seconds": elapsed_time}, ignore_index=True)
+            elapsed_time_df = pd.concat([elapsed_time_df, pd.DataFrame([{"module": module, "elapsed_time_seconds": elapsed_time}])], ignore_index=True)
         elif module ==  "long_term":
             logger.info(f"Running {module} module")
-            start_time = time.time()
+            start_time = time.perf_counter()
             
             if not ot_scheduling_input_exists(project_root):
                 raise ValueError("To run ot_scheduling module, it requires preprocessing_blocks results first.")
             
             results[module] = run_long_term(config.get(module, {}), project_root) 
-            elapsed_time = time.time() - start_time
+            elapsed_time = time.perf_counter() - start_time
             logger.info(f"{module} module completed in %.2f seconds", elapsed_time)
-            elapsed_time_df = elapsed_time_df._append({"module": module, "elapsed_time_seconds": elapsed_time}, ignore_index=True)
+            elapsed_time_df = pd.concat([elapsed_time_df, pd.DataFrame([{"module": module, "elapsed_time_seconds": elapsed_time}])], ignore_index=True)
         elif module == "long_run":
             logger.info(f"Running {module} module")
-            start_time = time.time()
+            start_time = time.perf_counter()
             
             lr_config = config.get(module, {})
             if "seeds" not in lr_config:
@@ -150,6 +153,7 @@ def run_processing_modules(selected: list[str], config: Dict[str, Any], project_
             
             seeds = lr_config["seeds"]
             all_results = []
+            timings = []
             for seed in seeds:
                 logger.info(f"Running long_run with seed {seed}")
 
@@ -160,18 +164,22 @@ def run_processing_modules(selected: list[str], config: Dict[str, Any], project_
                 
                 # Run the modules sequentially for each seed
                 logger.info(f"Running queue_policy module for seed {seed}")
-                queue_policy_results = run_queue_policy(config.get("queue_policy", {}), project_root, long_run_mode=True)
+                with measure_module(timings, "queue_policy", seed):
+                    queue_policy_results = run_queue_policy(config.get("queue_policy", {}), project_root, long_run_mode=True)
                 
                 logger.info(f"Running overtime module for seed {seed}")
-                overtime_results = run_overtime_management(config.get("overtime", {}), project_root, long_run_mode=True)
+                with measure_module(timings, "overtime", seed):
+                    overtime_results = run_overtime_management(config.get("overtime", {}), project_root, long_run_mode=True)
                 
                 logger.info(f"Running preprocessing_blocks module for seed {seed}")
-                preprocessing_results = run_preprocessing_blocks(config.get("preprocessing_blocks", {}), 
-                                                                 project_root, {"queue_policy": queue_policy_results, "overtime": overtime_results},
-                                                                 long_run_mode=True)
+                with measure_module(timings, "preprocessing_blocks", seed):
+                    preprocessing_results = run_preprocessing_blocks(config.get("preprocessing_blocks", {}),
+                                                                     project_root, {"queue_policy": queue_policy_results, "overtime": overtime_results},
+                                                                     long_run_mode=True)
                 
                 logger.info(f"Running long_term module for seed {seed}")
-                long_term_results = run_long_term(config.get("long_term", {}), project_root, long_run_mode=True) 
+                long_term_results = run_long_term(config.get("long_term", {}), project_root, long_run_mode=True,
+                                                  overtime_results=overtime_results, timings=timings)
                 
                 all_results.append({
                     "seed": seed,
@@ -180,22 +188,24 @@ def run_processing_modules(selected: list[str], config: Dict[str, Any], project_
                     "preprocessing_blocks": preprocessing_results,
                     "long_term": long_term_results
                 })
+
+            save_module_timings(timings, project_root, "long_run")
             
-            elapsed_time = time.time() - start_time
+            elapsed_time = time.perf_counter() - start_time
             logger.info(f"{module} module completed in %.2f seconds", elapsed_time)
-            elapsed_time_df = elapsed_time_df._append({"module": module, "elapsed_time_seconds": elapsed_time}, ignore_index=True)
+            elapsed_time_df = pd.concat([elapsed_time_df, pd.DataFrame([{"module": module, "elapsed_time_seconds": elapsed_time}])], ignore_index=True)
         elif module == "baseline_run":
             logger.info(f"Running {module} module")
-            start_time = time.time()
+            start_time = time.perf_counter()
             results[module] = run_baseline_run(config.get(module, {}), project_root)
-            elapsed_time = time.time() - start_time
+            elapsed_time = time.perf_counter() - start_time
             logger.info(f"{module} module completed in %.2f seconds", elapsed_time)
-            elapsed_time_df = elapsed_time_df._append({"module": module, "elapsed_time_seconds": elapsed_time}, ignore_index=True)
+            elapsed_time_df = pd.concat([elapsed_time_df, pd.DataFrame([{"module": module, "elapsed_time_seconds": elapsed_time}])], ignore_index=True)
         else:
             raise ValueError(f"Unknown module: {module}")
     
-    elapsed_time_overall = time.time() - start_time_overall
-    elapsed_time_df = elapsed_time_df._append({"module": "overall", "elapsed_time_seconds": elapsed_time_overall}, ignore_index=True)
+    elapsed_time_overall = time.perf_counter() - start_time_overall
+    elapsed_time_df = pd.concat([elapsed_time_df, pd.DataFrame([{"module": "overall", "elapsed_time_seconds": elapsed_time_overall}])], ignore_index=True)
     
     elapsed_time_path = project_root / "output" / "modules_elapsed_time.csv"
     if not elapsed_time_path.parent.exists():
@@ -206,37 +216,84 @@ def run_processing_modules(selected: list[str], config: Dict[str, Any], project_
     return results
 
 
-def clear_all_log_files(project_root: Path) -> None:
-    '''Clear all log files in the logs directory.'''
-    
-    logs_dir = project_root / "logs"
-    if logs_dir.exists() and logs_dir.is_dir():
-        for log_file in logs_dir.glob("*.log"):
-            log_file.unlink()
-        
-        for module_dir in (project_root / "modules").iterdir():
-            module_logs_dir = module_dir / "logs"
-            if module_logs_dir.exists() and module_logs_dir.is_dir():
-                for log_file in module_logs_dir.glob("*.log"):
-                    log_file.unlink()
+def log_files_to_clear(project_root: Path) -> list[Path]:
+    '''List the existing root and immediate module logs without changing them.'''
+    candidates = list((project_root / "logs").glob("*.log"))
+    candidates.extend((project_root / "modules").glob("*/logs/*.log"))
+    return sorted(path for path in candidates if path.is_file())
+
+
+def existing_output_locations(project_root: Path, selected: list[str]) -> list[Path]:
+    '''List output locations that the selected workflows can write to.'''
+    output_modules = set(selected)
+    if "long_run" in selected:
+        output_modules.update(["queue_policy", "long_term", "ot_scheduling"])
+    if "baseline_run" in selected:
+        output_modules.add("ot_scheduling")
+
+    locations = {project_root / "modules" / name / "output" for name in output_modules}
+    locations.add(project_root / "output" / "modules_elapsed_time.csv")
+    for workflow in ("long_run", "baseline_run"):
+        if workflow in selected:
+            for suffix in ("modules_elapsed_time.csv", "modules_elapsed_time_summary.csv",
+                           "ot_scheduling_elapsed_time_by_month.csv"):
+                locations.add(project_root / "output" / f"{workflow}_{suffix}")
+
+    # Solver logs inside instance subdirectories are overwritten during solving.
+    if {"long_term", "long_run"} & set(selected):
+        locations.add(project_root / "modules" / "long_term" / "logs")
+    if {"ot_scheduling", "baseline_run"} & set(selected):
+        locations.add(project_root / "modules" / "ot_scheduling" / "logs")
+    return sorted(path for path in locations if path.exists())
+
+
+def confirm_run(project_root: Path, selected: list[str], log_files: list[Path]) -> bool:
+    '''Require explicit confirmation before deleting logs or replacing outputs.'''
+    locations = existing_output_locations(project_root, selected)
+    if not log_files and not locations:
+        return True
+
+    print("Selected modules: " + ", ".join(selected))
+    if log_files:
+        print("The following existing log files will be permanently deleted:")
+        for path in log_files:
+            print(f"  - {path.relative_to(project_root)}")
+    if locations:
+        print("Existing files in the following locations may be overwritten during this run:")
+        for path in locations:
+            print(f"  - {path.relative_to(project_root)}")
+    try:
+        answer = input("Do you want to continue? [y/N]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        answer = ""
+    if answer in {"y", "yes"}:
+        return True
+    print("Run cancelled. No files were changed.")
+    return False
 
 
 def main() -> None:
-	parser = build_arg_parser()
-	args = parser.parse_args()
+    parser = build_arg_parser()
+    args = parser.parse_args()
 
-	project_root = Path(__file__).parent
-	cfg = load_config(project_root / args.config)
-	logger = get_logger("orchestrator", log_level=cfg.get("log_level", "INFO"), log_file=project_root / "logs" / "orchestrator.log")
+    project_root = Path(__file__).parent
+    cfg = load_config(project_root / args.config)
+    log_files = log_files_to_clear(project_root)
+    if not confirm_run(project_root, args.modules, log_files):
+        return
+    for log_file in log_files:
+        log_file.unlink()
 
-	try:
-		results = run_processing_modules(args.modules, cfg.data.get("modules", {}), project_root)
-		logger.info("All modules completed: %s", list(results.keys()))
-	except Exception as exc:
-		logger.exception("Pipeline failed: %s", exc)
-		raise SystemExit(1)
+    logger = get_logger("orchestrator", log_level=cfg.get("log_level", "INFO"),
+                        log_file=project_root / "logs" / "orchestrator.log")
+    try:
+        results = run_processing_modules(args.modules, cfg.data.get("modules", {}), project_root)
+        logger.info("All modules completed: %s", list(results.keys()))
+    except Exception as exc:
+        logger.exception("Pipeline failed: %s", exc)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
-    clear_all_log_files(Path(__file__).parent)
     main()

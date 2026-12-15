@@ -47,8 +47,14 @@ class OT_Model:
         D = params.monthDays
         # N = params.dayTimes
         B = params.blockIds
-        S = params.specialties
+        S = params.subspecs_to_schedule
         S_prio = params.prioritySpecialties
+        S_above_R = params.subspecs_above_r
+        S_subset = list()
+        for s in S:
+            for b in B:
+                if params.teamsAvailab[s][b] == 0:
+                    S_subset.append(s)
 
         model.x = pyo.Var(T, B, S, domain=pyo.Binary)
 
@@ -65,9 +71,10 @@ class OT_Model:
         
         # slack variable for anesthetists availability
         model.a = pyo.Var(B, domain=pyo.NonNegativeIntegers)
-        anest_constant = len(params.operRooms) * len(params.blockIds) * len(params.specialties)
+        anest_constant = len(T) * len(B) * len(S)
 
-        fFeasibilityExpr = sum(sum(model.h[b, s] + anest_constant * model.a[b] for s in S) for b in B)
+        fFeasibilityExpr = sum(sum(model.h[b, s] for b in B) for s in S) + sum(model.a[b] for b in B) * anest_constant
+
         fGradeExpr = sum(
                         sum(
                             sum(
@@ -76,15 +83,34 @@ class OT_Model:
                             for s in S) 
                         for b in B) 
                     for t in T)
-        f0Expr = sum(sum(sum(model.x[t, b, s] for s in S_prio) for b in B) for t in T)        
-        f1Expr = sum(sum(sum(model.x[t, b, s] for s in S) for b in B) for t in T)
-        # f2Expr = model.L
-        f3Expr = sum(sum(sum(model.y[t, day, s] for s in S) for day in D) for t in T)
 
-        return model, [fFeasibilityExpr, fGradeExpr, f0Expr, f1Expr, f3Expr]
+        fPrioExpr = sum(sum(sum(model.x[t, b, s] for s in S_prio) for b in B) for t in T)
+
+        fBigQueuesExpr = sum(sum(sum(model.x[t, b, s] for s in S_above_R) for b in B) for t in T)
+
+        fAllExpr = sum(sum(sum(model.x[t, b, s] for s in S) for b in B) for t in T)
+
+        fAllDayExpr = sum(sum(sum(model.y[t, day, s] for s in S) for day in D) for t in T)
+
+        return model, [fFeasibilityExpr, fGradeExpr, fPrioExpr, fBigQueuesExpr, fAllExpr, fAllDayExpr]
 
 
-    def createAllocConstraints(self, model, params):
+    def setPreallocatedBlocks(self, model, preallocated_blocks):
+        """Set the preallocated blocks in the model.
+        Args:
+            model: Pyomo ConcreteModel object
+            preallocated_blocks: Dictionary with preallocated blocks for each specialty
+        """
+        logger = self.logger
+        logger.info("Setting preallocated blocks in the model")
+
+        for t in preallocated_blocks:
+            for b in preallocated_blocks[t]:
+                for s in preallocated_blocks[t][b]:
+                    model.x[t, b, s].fix(1)
+
+
+    def createAllocConstraints(self, model, params, demand_constaints_on=True):
         """Create the constraints related to priority block's allocation (ObjF1)
         Args:
             model: Pyomo ConcreteModel object
@@ -94,7 +120,7 @@ class OT_Model:
         self.logger.info("Creating allocation constraints")
         T = params.operRooms
         B = params.blockIds
-        S = params.specialties
+        S = params.subspecs_to_schedule
         
         # only consider transplant subspecialties that are in the instance specialties list:
         S_tx = list(set(S) & set(params.transplantSubspecialties))
@@ -183,7 +209,7 @@ class OT_Model:
         
         self.logger.info("Creating deficit balance constraints")
         model.DeficitBalance = pyo.ConstraintList()
-        for s in params.specialties:
+        for s in params.subspecs_to_schedule:
             if params.low_q[s] > 0 and params.up_q[s] > params.low_q[s] + 1:
                 # up_q - x_tbs
                 expr = (params.up_q[s] - sum(sum(model.x[t, b, s] for t in params.operRooms) 
@@ -212,7 +238,7 @@ class OT_Model:
         self.logger.info("Creating sequential blocks constraints")
         T = params.operRooms
         B = params.blockIds
-        S = params.specialties
+        S = params.subspecs_to_schedule
 
         model.sequentialBlocks_1 = pyo.ConstraintList()
         for t in T:
@@ -262,11 +288,11 @@ class OT_Model:
         results = solver.solve(model, tee=False, logfile=str(log_path), timelimit=tl)
         finishTime = time.time()
 
-        blocks_count = self.checkAndSaveResults(model, results, params,
+        [blocks_count, results_dict] = self.checkAndSaveResults(model, results, params,
                             finishTime - initTime, ordinalObj)
         self.logger.info(f'Finished solving Obj{ordinalObj}')
         self.logger.info(f'Blocks count for Obj{ordinalObj}:\n{blocks_count}')
-        return blocks_count
+        return [blocks_count, results_dict]
 
 
     def checkAndSaveResults(self, model, results, params, time, ordinalObj=0):
@@ -294,7 +320,8 @@ class OT_Model:
         self.logger.info(f'Obj{ordinalObj} finished with status: {results.solver.status}')
         self.logger.info(f'Solver termination condition: {results.solver.termination_condition}')
         self.logger.info('Displaying model at model logger:')
-            
+
+        results_dict = None
         if (results.solver.status == pyo.SolverStatus.ok) and \
             ((results.solver.termination_condition == pyo.TerminationCondition.optimal) or \
              (results.solver.termination_condition == pyo.TerminationCondition.maxTimeLimit)):
@@ -315,6 +342,7 @@ class OT_Model:
             buf.close()
 
             df_count = None
+            results_dict = None
             self.logger.info('Optimal solution found')
             self.logger.info(f'Objective value: {pyo.value(model.obj)}')
             if self.long_run_mode:
@@ -326,14 +354,15 @@ class OT_Model:
             else:
                 outputPath = self.module_root / "output" / params.instance
             os.makedirs(outputPath, exist_ok=True)
-            df_count = self.saveResults(model, params, outputPath, ordinalObj)
+            df_count, results_dict = self.saveResults(model, params, outputPath, ordinalObj)
         else:
             self.logger.info('No solution found')
+            results_dict = None
             df_count = None
         
         self.logger.info(f'Finished checking and saving results for Obj{ordinalObj}')
         self.logger.info(f'df_count:\n{df_count}')
-        return df_count 
+        return [df_count, results_dict]
 
 
     def saveResults(self, m, params, outputPath, ordinalObj=0):
@@ -362,7 +391,7 @@ class OT_Model:
             result[o] = {}
             for b in params.blockIds:
                 result[o][b] = [
-                    s for s in params.specialties if m.x[o, b, s].value > 0.9]
+                    s for s in params.subspecs_to_schedule if m.x[o, b, s].value > 0.9]
 
         df = pd.DataFrame(result)
 
@@ -376,7 +405,7 @@ class OT_Model:
         # unmet_demand = {}
         for o in params.operRooms:
             for b in params.blockIds:
-                for s in params.specialties:
+                for s in params.subspecs_to_schedule:
                     if m.x[o, b, s].value > 0.9:
                         count_blocks[s] = count_blocks.get(s, 0) + 1
                     else:
@@ -419,7 +448,7 @@ class OT_Model:
         #  saving, per specialty, the number of extra teams needed per block and per specialty (from variable h[b, s])
         extra_teams_needed = {}
         for b in params.blockIds:
-            for s in params.specialties:
+            for s in params.subspecs_to_schedule:
                 extra_teams_needed[(b, s)] = int(m.h[b, s].value)
         df_teams = pd.DataFrame({
             'Block': [b for b, s in extra_teams_needed.keys()],
@@ -436,15 +465,16 @@ class OT_Model:
                 result_y[o] = {}
                 for d in params.monthDays:
                     result_y[o][d] = [
-                        1 for s in params.specialties if m.y[o, d, s].value > 0.9]
+                        1 for s in params.subspecs_to_schedule if m.y[o, d, s].value > 0.9]
                     dayUsedCounter += sum(
-                        [1 for s in params.specialties if m.y[o, d, s].value > 0.9])
+                        [1 for s in params.subspecs_to_schedule if m.y[o, d, s].value > 0.9])
 
             df_y = pd.DataFrame(result_y)
             for column in df_y.columns:
                 df_y[column] = df_y[column].apply(
                     lambda x: x[0] if len(x) > 0 else '')
 
+            df_y = df_y.astype(object)
             df_y.loc['Total de dias utilizados por somente uma especialidade'] = ''
             df_y.loc['Total de dias utilizados por somente uma especialidade',
                     params.operRooms[0]] = dayUsedCounter
@@ -452,4 +482,4 @@ class OT_Model:
             
         self.logger.info(f'Results for Obj{ordinalObj} saved in {path}')
         self.logger.info(f'df_count:\n{df_count}')
-        return df_count
+        return df_count, result

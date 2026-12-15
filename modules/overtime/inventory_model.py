@@ -35,7 +35,7 @@ class OvertimeInventoryModel:
         np.random.seed(self.seed)
 
     def gain_f(self, k: int) -> float:
-        '''Expected gain when planning k surgeries. Uses the survival curve: P(X >= k) = P(X > k-1).
+        '''Expected marginal gain from adding the kth surgery: R * P(X >= k).
         Args:
             k (int): Number of surgeries planned.
         Returns:
@@ -84,20 +84,21 @@ class OvertimeInventoryModel:
 
 
     def expected_value(self, k: int) -> float:
-        '''Expected net value: gain - cost.
+        '''Expected marginal net value: gain at k minus the cost increase from k-1 to k.
         Args:
             k (int): Number of surgeries planned.
         Returns:
-            float: Expected net value.
+            float: Expected marginal net value.
         '''
         
-        res = self.gain_f(k) - self.expected_cancel_cost(k)
-        self.logger.info(f"Expected net value for k={k}: {res}")
+        marginal_cost = self.expected_cancel_cost(k) - self.expected_cancel_cost(k - 1)
+        res = self.gain_f(k) - marginal_cost
+        self.logger.info(f"Expected marginal net value for k={k}: {res}")
         return res
 
 
     def build_gain_cost_df(self) -> pd.DataFrame:
-        '''Build a DataFrame with gain, cost, and net value for different k.
+        '''Build a DataFrame with marginal gain, cost, and net value for different k.
         Returns:
             pd.DataFrame: DataFrame with columns 'k', 'gain', 'cost', 'net_value'.
         '''
@@ -109,7 +110,8 @@ class OvertimeInventoryModel:
         data = {
             'k': ks,
             'gain': np.array([self.gain_f(k) for k in ks]),
-            'cost': np.array([self.expected_cancel_cost(k) for k in ks]),
+            # No planned surgeries means no cancellation cost: Q(0) = 0.
+            'cost': np.diff([self.expected_cancel_cost(k) for k in ks], prepend=0.0),
         }
         data['net_value'] = data['gain'] - data['cost']
 
@@ -125,7 +127,7 @@ class OvertimeInventoryModel:
         return res_df
     
     def find_optimal_k(self) -> pd.DataFrame:
-        '''Find the optimal number of surgeries to plan (k*) that maximizes number of surgeries planned.
+        '''Find the largest k with nonnegative expected marginal net value.
         Returns:
             int: Optimal number of surgeries to plan.
         '''
@@ -133,7 +135,7 @@ class OvertimeInventoryModel:
         self.logger.info(f"Finding optimal number of surgeries to plan (k*) for subspecialty: {self.subspec}")
         gain_cost_df = self.build_gain_cost_df()
         
-        # optimal row is the last positive net value among the sorted rows (by k)        
+        # With fixed capacity and R, C >= 0, marginal net values decrease with k.
         optimal_rows = gain_cost_df[gain_cost_df['net_value'] >= 0]
         if optimal_rows.empty:
             self.logger.info("No positive net value found. Optimal k is 0.")

@@ -13,9 +13,25 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# csv and log files
+# Local datasets and generated artifacts, including non-CSV metadata.
+/input/
+/output/
+/logs/
+/modules/**/input/
+/modules/**/input_*/
+/modules/**/output/
+/modules/**/logs/
+/modules/ot_scheduling/instances/
+/data_analysis/
+
+# Data exports, solver artifacts, and analysis caches
 *.csv
 *.log
 *.lp
 *.png
+*.pdf
+*.ipynb
+.Rhistory
+.RData
 .Rproj.user
+.vscode/

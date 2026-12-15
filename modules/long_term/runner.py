@@ -3,19 +3,20 @@ from common.paths import Paths
 
 from typing import Dict, Any
 import pandas as pd
-import numpy as np
 
 from common.logging import get_logger
 from modules.long_term.lt_management import LTManagement
 
 
-def run(config: Dict[str, Any], project_root: Path, long_run_mode: bool = False) -> Dict[str, Any]:
+def run(config: Dict[str, Any], project_root: Path, long_run_mode: bool = False, overtime_results = None,
+        timings: list[dict[str, Any]] | None = None) -> Dict[str, Any]:
     '''Run the long term management module with the given configuration.
     
     Parameters:
         config (Dict[str, Any]): Configuration parameters for the long term management module.
         project_root (Path): The root directory of the project.
         long_run_mode (bool): Flag indicating whether to run in long-run mode.
+        timings (list, optional): Collector for monthly OT scheduling runtimes.
         
     Returns:
         Dict[str, Any]: Results and metadata from the OT scheduling run.
@@ -28,16 +29,25 @@ def run(config: Dict[str, Any], project_root: Path, long_run_mode: bool = False)
     queue_name = config.get("queue", "initial_queue_0")
     simulation_months = config.get("simulation_months", 1)
     seed = config.get("seed", 42)
-    np.random.seed(seed)
     
     logger.info("Starting Long Term Management module")
     queue = pd.read_csv(module_root / "input" / f"{queue_name}.csv")
     q_limits_dict = read_queue_policy_results(project_root)
+
+    if overtime_results is None:
+        logger.info("No overtime results provided; reading from default output file.")
+        overtime_results_df = pd.read_csv(project_root / "modules" / "overtime"/ "output" / "pmfs_optimal_surgs_per_block.csv")
+        overtime_results = {
+            subspec: pmf.drop(columns='subspec').reset_index(drop=True)
+            for subspec, pmf in overtime_results_df.groupby('subspec', sort=False)
+        }
+
     r_vals = define_r_vals(project_root, q_limits_dict)
     
     lt_management = LTManagement(module_root=module_root, queue=queue, q_limits_dict=q_limits_dict, 
-                                 r_vals=r_vals, long_run_mode=long_run_mode, seed=seed)
-    result = lt_management.run_simulation(simulation_months)
+                                 r_vals=r_vals, long_run_mode=long_run_mode, seed=seed,
+                                 overtime_results=overtime_results)
+    result = lt_management.run_simulation(simulation_months, timings=timings)
     logger.info("Long Term Management module completed")
     
     return result
@@ -61,7 +71,8 @@ def define_r_vals(project_root, q_limits_dict: Dict[str, Any]) -> Dict[str, floa
     
     r_vals = {}
     for subspec, (q_lb, q_ub) in q_limits_dict.items():
-        r_vals[subspec] = np.ceil((q_lb + q_ub) / 2)
+        # r_vals[subspec] = np.ceil((q_lb + q_ub) / 2)
+        r_vals[subspec] = q_lb
     
     
     # save r_vals to output file

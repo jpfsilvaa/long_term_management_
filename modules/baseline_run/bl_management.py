@@ -4,6 +4,8 @@ from arrow import get
 from common.logging import get_logger
 from common import paths
 from common.config import load_config
+from common.patient_arrivals import load_patient_arrivals
+from common.timing import measure_module
 
 import os
 
@@ -32,62 +34,48 @@ class BLManagement:
         self.block_distributions = block_distributions
         np.random.seed(seed)
         
-    def run_simulation(self, simulation_months: int) -> Dict[str, Any]:
+    def run_simulation(self, simulation_months: list[str], timings: list[dict[str, Any]] | None = None) -> Dict[str, Any]:
         '''Run the baseline management simulation for the specified number of months.
 
         Parameters:
-            simulation_months (int): Number of months to simulate
+            simulation_months (list[str]): Month labels to simulate
+            timings (list, optional): Collector for monthly OT scheduling runtimes.
         '''
         logger = self.logger
         logger.info(f"Running baseline management simulation for {simulation_months} months")
+        self.arrivals = load_patient_arrivals(
+            self.module_root.resolve().parent.parent, self.seed,
+            simulation_months, self.queue['subspec'].unique().tolist(),
+        )
         
         for sim_month in range(len(simulation_months)):
             logger.info(f"Simulating month-{sim_month} ({simulation_months[sim_month]}) ({sim_month + 1} / {len(simulation_months)})")
             
             subspecs_all = self.queue['subspec'].unique().tolist()
             subspecs_to_schedule = []
+            queues_dict = dict(zip(self.queue['subspec'], self.queue['size']))
+            queues_to_blocks_dict = self.queues_to_blocks(queues_dict)
             
             results = {}
             project_root = Path(self.module_root).parent.parent
             config_path = project_root / "config"
             bl_config = load_config(config_path / "settings.json").get("modules", {}).get("baseline_run", {})
-            results[sim_month] = run_ot_scheduling_baseline(bl_config, 
-                                                      project_root, subspecs_to_schedule,
-                                                      simulation_months[sim_month], self.seed)
+            with measure_module(timings, "ot_scheduling", self.seed, month=simulation_months[sim_month]):
+                [results[sim_month], result_dict] = run_ot_scheduling_baseline(config=bl_config,
+                                                          project_root=project_root, subspecs_all=subspecs_all, subspecs_to_schedule=subspecs_to_schedule,
+                                                          month_name=simulation_months[sim_month], seed=self.seed, queues=queues_to_blocks_dict)
             
             logger.info(f"OT scheduling module completed for month-{sim_month} ({simulation_months[sim_month]})")
             self.decrement_queue(results[sim_month], sim_month)
             
-            arrival_vals = self.define_patient_arrival_vals(subspecs_all)
+            arrival_vals = self.define_patient_arrival_vals(subspecs_all, simulation_months[sim_month])
             logger.info(f"Patient arrivals for month-{sim_month} ({simulation_months[sim_month]}): {arrival_vals}")
             self.increment_queue(arrival_vals, sim_month)
 
 
-    def define_patient_arrival_vals(self, subspecs):
-        '''Define patient arrival values for each subspecialty.'''
-        
-        arrival_dict = {}
-        for subspec in subspecs:
-            demand_file = Path(__file__).parent.parent.parent / "modules" / "queue_policy" / "input" / \
-                "distributions" / "tables" / f"demand_distribution_{subspec.replace(' ', '_')}.csv"
-            df_demand = pd.read_csv(demand_file)
-            
-            demand_values = df_demand['demand'].values
-            probabilities = df_demand['probabilities'].values
-            probabilities = np.clip(probabilities, 0, None)  # clip negative values to 0
-            probabilities = probabilities / probabilities.sum()  # normalize to sum to 1
-            
-            arrival_dict[subspec] = self.pick_demand_val({'demand_values': demand_values, 'probabilities': probabilities})
-            
-        return arrival_dict
-
-
-    def pick_demand_val(self, demand_dict: Dict[str, Any]) -> int:
-        '''Randomly pick the demand value for a given subspecialty from the demand dictionary.'''
-        
-        demand_val = np.random.choice(
-            demand_dict['demand_values'], p=demand_dict['probabilities'])
-        return demand_val
+    def define_patient_arrival_vals(self, subspecs, month):
+        '''Read this month's shared scenario without consuming random numbers.'''
+        return {subspec: int(self.arrivals.loc[(month, subspec)]) for subspec in subspecs}
 
 
     def increment_queue(self, arrival_vals: Dict[str, int], month: int) -> pd.DataFrame:
@@ -157,3 +145,23 @@ class BLManagement:
         df_realization.to_csv(output_path, index=False)
         
         return sum_surgeries_executed
+
+
+    def queues_to_blocks(self, queues: Dict[str, int]) -> Dict[str, int]:
+        '''Transform the queue sizes to the number of blocks needed for each subspecialty.'''
+
+        blocks_needed = {}
+        for subspec, queue_size in queues.items():
+            blocks_needed[subspec] = self.transform_queue_size_to_blocks(subspec, queue_size)
+
+        return blocks_needed
+
+
+    def transform_queue_size_to_blocks(self, subspec: str, queue_size: int) -> int:
+        '''Transform the queue size to the number of blocks needed for a given subspecialty.'''
+
+        df_pmf = self.block_distributions
+        mean_surgs_per_block = np.sum(df_pmf['num_surgs'] * df_pmf[subspec])
+        blocks_needed = int(np.ceil(queue_size / mean_surgs_per_block))
+
+        return blocks_needed

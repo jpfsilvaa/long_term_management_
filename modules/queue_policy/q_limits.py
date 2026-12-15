@@ -306,7 +306,8 @@ class QLimits:
             return 0, 0
         
         Qlb = self.find_Qlb(initial_Q, demand_probs_df, exp_demand, subspec)
-        Qub = self.find_Qub(Qlb, demand_probs_df, exp_demand, subspec)
+        # Qub = self.find_Qub(Qlb, demand_probs_df, exp_demand, subspec)
+        Qub = 0
 
         return Qlb, Qub
 

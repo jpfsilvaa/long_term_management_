@@ -144,7 +144,7 @@ def _handle_noop_only_normalize(df: pd.DataFrame) -> pd.DataFrame:
 
 def main() -> None:
     curr_dir = Path(__file__).resolve().parent.parent
-    instance_path = curr_dir / "instances" / "INST_DEZ25"
+    instance_path = curr_dir / "instances" / "INST_SEP26"
     print(curr_dir)
     clean_instance(instance_path)
 

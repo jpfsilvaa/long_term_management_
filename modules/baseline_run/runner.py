@@ -6,6 +6,7 @@ import pandas as pd
 import numpy as np
 
 from common.logging import get_logger
+from common.timing import save_module_timings
 from modules.baseline_run.bl_management import BLManagement
 from modules.ot_scheduling.src.pyomo_solver.solver import OT_Solver
 
@@ -33,15 +34,18 @@ def run(config: Dict[str, Any], project_root: Path) -> Dict[str, Any]:
     initial_queue = pd.read_csv(lt_module_path / "input" / f"{queue_name}.csv")
     
     block_dists = get_block_distributions(module_root, initial_queue)
+    timings = []
     for seed in seeds:
         np.random.seed(seed)
         logger.info(f"Starting Baseline Run with seed {seed}")
         
         initial_queue = pd.read_csv(lt_module_path / "input" / f"{queue_name}.csv")
         bl_management = BLManagement(module_root=module_root, queue=initial_queue, seed=seed, block_distributions=block_dists)
-        bl_management.run_simulation(simulation_months)
+        bl_management.run_simulation(simulation_months, timings=timings)
         
         logger.info(f"Baseline Run with seed {seed} completed")
+
+    save_module_timings(timings, project_root, "baseline_run")
     
 def get_block_distributions(module_root: Path, initial_queue: pd.DataFrame) -> Dict[str, Any]:
     '''Get block distributions for each subspecialty.'''

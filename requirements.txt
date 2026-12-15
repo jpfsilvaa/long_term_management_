@@ -8,3 +8,4 @@ scipy==1.17.0
 setuptools==80.10.2
 six==1.17.0
 wheel==0.46.3
+arrow==1.4.0

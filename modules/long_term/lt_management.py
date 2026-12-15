@@ -2,6 +2,8 @@ from pathlib import Path
 from common.logging import get_logger
 from common import paths
 from common.config import load_config
+from common.patient_arrivals import load_patient_arrivals
+from common.timing import measure_module
 
 import pandas as pd
 import numpy as np
@@ -9,9 +11,11 @@ import numpy as np
 from typing import Dict, Any
 
 from modules.ot_scheduling.runner import run_lt as run_ot_scheduling_lt
+from modules.preprocessing_blocks.block_demand_calc import BlockDemandCalc
 
 class LTManagement:
-    def __init__(self, module_root='.', queue=None, q_limits_dict=None, r_vals=None, long_run_mode=False, seed=42) -> None:
+    def __init__(self, module_root='.', queue=None, q_limits_dict=None, r_vals=None, long_run_mode=False, seed=42,
+                 overtime_results=None) -> None:
         '''Initialize QLimits class.
 
         Parameters:
@@ -27,22 +31,33 @@ class LTManagement:
         self.r_vals = r_vals
         self.long_run_mode = long_run_mode
         self.seed = seed
-        np.random.seed(seed)
+        self.overtime_results = overtime_results
         
-    def run_simulation(self, simulation_months: int) -> Dict[str, Any]:
+        # Stream 1 is for surgeries; arrivals use default_rng(seed) separately.
+        # Keep this generator alive across months so the sequence advances.
+        self.rng = np.random.default_rng([1, seed])
+
+    def run_simulation(self, simulation_months: list[str], timings: list[dict[str, Any]] | None = None) -> Dict[str, Any]:
         '''Run the long term management simulation for the specified number of months.
 
         Parameters:
-            simulation_months (int): Number of months to simulate
+            simulation_months (list[str]): Month labels to simulate
+            timings (list, optional): Collector for monthly OT scheduling runtimes.
         '''
         logger = self.logger
         logger.info(f"Running long term management simulation for {simulation_months} months")
+        self.arrivals = load_patient_arrivals(
+            self.module_root.resolve().parent.parent, self.seed,
+            simulation_months, self.queue['subspec'].unique().tolist(),
+        )
         
         for sim_month in range(len(simulation_months)):
             logger.info(f"Simulating month-{sim_month} ({simulation_months[sim_month]}) ({sim_month + 1} / {len(simulation_months)})")
             
             subspecs_all = self.queue['subspec'].unique().tolist()
             subspecs_to_schedule = []
+            queue_sizes = self.queue.set_index('subspec')['size'].to_dict()
+            queue_sizes_blocks = self.trasform_queue_sizes_to_blocks(queue_sizes)
             
             for subspec, r_val in self.r_vals.items():
                 queue_size = self.queue[self.queue['subspec'] == subspec]['size'].iloc[0]
@@ -53,55 +68,33 @@ class LTManagement:
                     logger.info(f"{subspec} has queue size {queue_size} within R={r_val}; no scheduling needed")
             
             results = {}
-            if subspecs_to_schedule:
-                logger.info(f"Subspecialties to schedule on month-{sim_month} ({simulation_months[sim_month]}) ({len(subspecs_to_schedule)} subspecs): {subspecs_to_schedule}")
-                
-                if not self.ot_scheduling_input_exists(self.module_root.parent):
-                    raise ValueError("To run ot_scheduling module, it requires preprocessing_blocks results first.")
-                
-                project_root = Path(self.module_root).parent.parent
-                config_path = project_root / "config"
-                lt_config = load_config(config_path / "settings.json").get("modules", {}).get("long_term", {})
-                results[sim_month] = run_ot_scheduling_lt(lt_config, 
-                                                          project_root, subspecs_to_schedule,
-                                                          simulation_months[sim_month], self.long_run_mode, self.seed)
-                
-                logger.info(f"OT scheduling module completed for month-{sim_month} ({simulation_months[sim_month]})")
-                self.decrement_queue(results[sim_month], sim_month)
-                
-            else:
-                logger.info(">>> No subspecialties need scheduling this month.")
+            # if subspecs_to_schedule:
+            logger.info(f"Subspecialties to schedule on month-{sim_month} ({simulation_months[sim_month]}) "
+                        f"({len(subspecs_to_schedule)} subspecs of {len(subspecs_all)}): {subspecs_to_schedule}")
             
-            arrival_vals = self.define_patient_arrival_vals(subspecs_all)
+            if not self.ot_scheduling_input_exists(self.module_root.parent):
+                raise ValueError("To run ot_scheduling module, it requires preprocessing_blocks results first.")
+            
+            project_root = Path(self.module_root).parent.parent
+            config_path = project_root / "config"
+            lt_config = load_config(config_path / "settings.json").get("modules", {}).get("long_term", {})
+            with measure_module(timings, "ot_scheduling", self.seed, month=simulation_months[sim_month]):
+                [results[sim_month], result_dict] = run_ot_scheduling_lt(config=lt_config,
+                                                            project_root=project_root, subspecs_all=subspecs_all, subspecs_to_schedule=subspecs_to_schedule,
+                                                            month_name=simulation_months[sim_month], long_run_mode=self.long_run_mode, seed=self.seed,
+                                                            queues=queue_sizes_blocks)
+            
+            logger.info(f"OT scheduling module completed for month-{sim_month} ({simulation_months[sim_month]})")
+            self.decrement_queue(results[sim_month], sim_month)
+
+            arrival_vals = self.define_patient_arrival_vals(subspecs_all, simulation_months[sim_month])
             logger.info(f"Patient arrivals for month-{sim_month} ({simulation_months[sim_month]}): {arrival_vals}")
             self.increment_queue(arrival_vals, sim_month)
 
 
-    def define_patient_arrival_vals(self, subspecs):
-        '''Define patient arrival values for each subspecialty.'''
-        
-        arrival_dict = {}
-        for subspec in subspecs:
-            demand_file = Path(__file__).parent.parent.parent / "modules" / "queue_policy" / "input" / \
-                "distributions" / "tables" / f"demand_distribution_{subspec.replace(' ', '_')}.csv"
-            df_demand = pd.read_csv(demand_file)
-            
-            demand_values = df_demand['demand'].values
-            probabilities = df_demand['probabilities'].values
-            probabilities = np.clip(probabilities, 0, None)  # clip negative values to 0
-            probabilities = probabilities / probabilities.sum()  # normalize to sum to 1
-            
-            arrival_dict[subspec] = self.pick_demand_val({'demand_values': demand_values, 'probabilities': probabilities})
-            
-        return arrival_dict
-
-
-    def pick_demand_val(self, demand_dict: Dict[str, Any]) -> int:
-        '''Randomly pick the demand value for a given subspecialty from the demand dictionary.'''
-        
-        demand_val = np.random.choice(
-            demand_dict['demand_values'], p=demand_dict['probabilities'])
-        return demand_val
+    def define_patient_arrival_vals(self, subspecs, month):
+        '''Read this month's shared scenario without consuming random numbers.'''
+        return {subspec: int(self.arrivals.loc[(month, subspec)]) for subspec in subspecs}
 
 
     def increment_queue(self, arrival_vals: Dict[str, int], month: int) -> pd.DataFrame:
@@ -174,7 +167,7 @@ class LTManagement:
         probs = np.clip(df_pmf['prob'].values, 0, None)
         df_pmf['prob'] = probs / probs.sum()
         for b in range(1, blocks + 1):
-            executed_surgs = np.random.choice(df_pmf[f'num_surgs_i'], p=df_pmf['prob'].values)
+            executed_surgs = self.rng.choice(df_pmf[f'num_surgs_i'], p=df_pmf['prob'].values)
             sum_surgeries_executed += executed_surgs
             planned_executed_surgs[b] = [planned_surgs, executed_surgs]
         
@@ -207,3 +200,18 @@ class LTManagement:
             block_demand_file = project_root / "preprocessing_blocks" / "output" / "block_demand.csv"
         
         return block_demand_file.exists()
+
+    def trasform_queue_sizes_to_blocks(self, queue_sizes: Dict[str, int]) -> Dict[str, int]:
+        '''Transform queue sizes (number of patients) to number of blocks based on the average number of patients per block
+        using the same approach as in the preprocessing_blocks module.
+        Args:
+            queue_sizes (Dict[str, int]): Dictionary of queue sizes (number of patients) for each subspecialty.
+        Returns:
+            Dict[str, int]: Dictionary of queue sizes transformed to number of blocks for each subspecialty.
+        '''
+        queue_sizes_blocks = {}
+        blockCalc = BlockDemandCalc(module_root=self.module_root, seed=self.seed,
+                                    long_run_mode=self.long_run_mode, calculate_queues=True)
+        queue_sizes_blocks = blockCalc.calculate_queue_size_in_blocks(queue_sizes, self.overtime_results)
+
+        return queue_sizes_blocks

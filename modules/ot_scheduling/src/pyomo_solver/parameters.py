@@ -9,17 +9,18 @@ from common.logging import get_logger
 class ModelParameters:
     def __init__(self, operRooms=list(),
                  monthDays=list(), dayTimes=list(),
-                 specialties=list(), up_q=dict(), revenue=dict(),
+                 specialties=list(), subspecs_to_schedule=list(), up_q=dict(), revenue=dict(),
                  cost=dict(), infra=dict(), low_q=dict(),
                  anestAvailab=dict(), teamsAvailab=dict(), allowedRooms=dict(),
                  priorities=dict(), needAnest=dict(), module_root=None,
-                 transplantSubspecs=list(), lt_mode = False, baseline=False):
+                 transplantSubspecs=list(), lt_mode = False, baseline=False, queues=None, second_round_on=False):
         self.module_root = module_root
         self.operRooms = operRooms
         self.monthDays = monthDays
         self.dayTimes = dayTimes
         self.blockIds = []
         self.specialties = specialties
+        self.subspecs_above_r = subspecs_to_schedule
         self.prioritySpecialties = []
         self.up_q = up_q
         self.revenue = revenue
@@ -40,6 +41,9 @@ class ModelParameters:
         self.transplantSubspecialties = transplantSubspecs
         self.lt_mode = lt_mode
         self.baseline = baseline
+        self.queues = queues if queues is not None else {}
+        # self.second_round_on = second_round_on
+        self.subspecs_to_schedule = None
         
         if lt_mode:
             self.logger = get_logger("ot_scheduling_lt.parameters", log_file=self.module_root / ".." / "long_term" /"logs" / "ot_scheduling_lt.log")
@@ -65,15 +69,32 @@ class ModelParameters:
             for subspec in self.specialties:
                 subspec_key = self.string_prep(subspec)
                 self.low_q[subspec_key] = 0
-                self.up_q[subspec_key] = 100
+                self.up_q[subspec_key] = self.queues[subspec.replace(' ', '_')]
+                if subspec == 'uro tx' or subspec == 'uro_tx':
+                    if self.up_q[subspec] % 2 != 0:
+                        self.logger.warning(f"Upper Q value for {subspec} is odd ({self.up_q[subspec]}). Adjusting to even number.")
+                        self.up_q[subspec] += 1
             return
         
         self.logger.info(f'Setting Q parameters from block demand file: {block_demand_file}')
         df_block_demand = pd.read_csv(block_demand_file)
         for _, row in df_block_demand.iterrows():
             subspec = self.string_prep(row['subspec'])
-            self.low_q[subspec] = row['lower_q_blocks']
-            self.up_q[subspec] = row['upper_q_blocks']
+            self.up_q[subspec] = self.queues[subspec.replace(' ', '_')]
+            if subspec == 'uro tx' or subspec == 'uro_tx':
+                if self.up_q[subspec] % 2 != 0:
+                    self.logger.warning(f"Upper Q value for {subspec} is odd ({self.up_q[subspec]}). Adjusting to even number.")
+                    self.up_q[subspec] += 1
+
+            if subspec not in self.subspecs_above_r:
+                self.low_q[subspec] = 0
+            else:
+                self.low_q[subspec] = row['lower_q_blocks']
+                if self.low_q[subspec] > self.up_q[subspec]:
+                    self.logger.warning(f"Lower Q value for {subspec} exceeds upper Q value. Adjusting lower Q to match upper Q.")
+                    self.low_q[subspec] = self.up_q[subspec]
+            # print(f"Set Q parameters for {subspec}: low_q = {self.low_q[subspec]}, up_q = {self.up_q[subspec]}")
+        # print("---------------------------------\n\n")
 
     def setParametersFromInstance(self, instance, month, year, block_demand_file):
         '''Set model parameters by reading data from CSV files for a given instance, month, and year.'''
@@ -82,10 +103,18 @@ class ModelParameters:
         self.instance = instance
         self.month = month
         self.year = int(year)
+        self.subspecs_to_schedule = None
 
         if self.lt_mode:
+            self.subspecs_above_r = [s.replace('_', ' ') for s in self.subspecs_above_r]
             self.specialties = [s.replace('_', ' ') for s in self.specialties]
-            self.logger.info(f'LONG_TERM: Specialties to schedule: {self.specialties}')
+            # self.subspecs_to_schedule = self.specialties if self.second_round_on else self.subspecs_above_r
+            self.subspecs_to_schedule = self.specialties
+            self.logger.info(f'LONG_TERM: Specialties above threshold: {self.subspecs_above_r}')
+            # if self.second_round_on:
+                # self.logger.info(f'LONG_TERM: Second round of allocation: '
+                                #  f'using preallocated blocks for OT scheduling to allocate the '
+                                #  f'remaining resources.')
         
         instancePath = Path(self.module_root) / f'instances/{instance}'
         df_infra = pd.read_csv(f'{instancePath}/infra_salas(psi).csv', sep=',')
@@ -96,31 +125,32 @@ class ModelParameters:
         if not self.lt_mode:
             self.logger.info('No specialties specified for scheduling; using all specialties from instance.')
             self.specialties = df_espec['sub-especialidades'].tolist()
+            self.subspecs_to_schedule = self.specialties
         
         self.set_q_parameters(block_demand_file)
         
         self.priority = {s: df_espec.loc[df_espec['sub-especialidades']
-                                         == s, 'prioridade'].values[0] for s in self.specialties}
+                                         == s, 'prioridade'].values[0] for s in self.subspecs_to_schedule}
         self.needAnest = {s: df_espec.loc[df_espec['sub-especialidades']
-                                          == s, 'precisa anestesista'].values[0] for s in self.specialties}
+                                          == s, 'precisa anestesista'].values[0] for s in self.subspecs_to_schedule}
 
         infra = {}
         for i in self.operRooms:
             infra[i] = {}
-            for k in self.specialties:
+            for k in self.subspecs_to_schedule:
                 infra[i][k] = df_infra.loc[df_infra['sub-especialidade/sala']
                                            == k, i].values[0]
         self.infra = infra
 
         prioritySpecialties = []
-        for s in self.specialties:
+        for s in self.subspecs_to_schedule:
             if self.priority[s] == 1:
                 prioritySpecialties.append(s)
         
         if not self.lt_mode:
             self.setPrioritySpecialties(prioritySpecialties)
         else:
-            self.setPrioritySpecialties([s for s in prioritySpecialties if s in self.specialties])
+            self.setPrioritySpecialties([s for s in prioritySpecialties if s in self.subspecs_to_schedule])
 
         # Tidying the data for using it as a parameter - teams availability
         df_disp_times = pd.read_csv(
@@ -136,7 +166,7 @@ class ModelParameters:
             self.blockIds.append(elem)
 
         teamsAvailab = {}
-        for k in self.specialties:
+        for k in self.subspecs_to_schedule:
             teamsAvailab[k] = {}
             for j in self.monthDays:
                 for i in self.dayTimes:
@@ -166,7 +196,7 @@ class ModelParameters:
                                         'dia_mes'] = dfs_per_room[r].loc[i-1, 'dia_mes']
             for b in self.blockIds:
                 dict_allowed_rooms[r][b] = {}
-                for k in self.specialties:
+                for k in self.subspecs_to_schedule:
                     dict_allowed_rooms[r][b][k] = dfs_per_room[r].loc[(
                         dfs_per_room[r]['dia_mes'] == b[0]) & (dfs_per_room[r]['turno'] == b[1]), k].values[0]
         self.allowedRooms = dict_allowed_rooms
@@ -185,8 +215,8 @@ class ModelParameters:
                                                         'anestesistas - total'].values[0]
         self.anestAvailab = anestAvailab
 
-        self.revenue = {s: 1 for s in self.specialties}
-        self.cost = {s: 0 for s in self.specialties}
+        self.revenue = {s: 1 for s in self.subspecs_to_schedule}
+        self.cost = {s: 0 for s in self.subspecs_to_schedule}
 
     def __str__(self):
         classStr = "ModelParameters:\n"

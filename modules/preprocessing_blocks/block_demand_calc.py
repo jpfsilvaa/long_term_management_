@@ -11,16 +11,21 @@ from scipy.signal import fftconvolve
 class BlockDemandCalc():
     '''Class to calculate block demand for surgeries.'''
     
-    def __init__(self, module_root: Path, alpha: float = 0.9, seed: int = 42, long_run_mode: bool = False) -> None:
+    def __init__(self, module_root: Path, alpha: float = 0.9, seed: int = 42, long_run_mode: bool = False, calculate_queues: bool = False) -> None:
         self.module_root = module_root
         self.alpha = alpha
         self.seed = seed
         self.long_run_mode = long_run_mode
-        np.random.seed(self.seed)
+        self.calculate_queues = calculate_queues
         
         self.logger = get_logger("preprocessing_blocks.block_demand_calc", log_file=module_root / "logs" / "preprocessing_blocks.log")
 
-        self.output_dir = self.module_root / 'output' if not long_run_mode else self.module_root.parent / 'long_run' / 'output' / f'seed_{self.seed}' / 'preprocessing_blocks'
+        if long_run_mode:
+            self.output_dir = self.module_root.parent / 'long_run' / 'output' / f'seed_{self.seed}' / 'preprocessing_blocks'
+        elif calculate_queues:
+            self.output_dir = self.module_root.parent / 'long_run' / 'output' / f'seed_{self.seed}' / 'preprocessing_blocks' / 'queues_in_blocks'
+        else:
+            self.output_dir = self.module_root / 'output'
         if not os.path.exists(self.output_dir):
             os.makedirs(self.output_dir)
     
@@ -103,12 +108,11 @@ class BlockDemandCalc():
             self.output_dir / "distributions"
         )
         
-        os.makedirs(output_path, exist_ok=True)
-        output_path = output_path / f"cumulative_distribution_{subspec}_q{q_limit}_alpha{alpha}.csv"
-        
-        cum_df.to_csv(output_path, index=False)
-
-        logger.info(f"Final distribution saved to {output_path}")
+        if not self.calculate_queues:
+            os.makedirs(output_path, exist_ok=True)
+            output_path = output_path / f"cumulative_distribution_{subspec}_q{q_limit}_alpha{alpha}.csv"
+            cum_df.to_csv(output_path, index=False)
+            logger.info(f"Final distribution saved to {output_path}")
 
         return blocks
     
@@ -139,7 +143,8 @@ class BlockDemandCalc():
                     }
                     continue
                 
-                upper_q_blocks = self.find_blocks_for_q(pmf_surgs, upper_q, subspec)
+                # upper_q_blocks = self.find_blocks_for_q(pmf_surgs, upper_q, subspec)
+                upper_q_blocks = 0
                 lower_q_blocks = self.find_blocks_for_q(pmf_surgs, lower_q, subspec)
                 block_demand[subspec] = {
                     "upper_q_blocks": upper_q_blocks,
@@ -155,4 +160,31 @@ class BlockDemandCalc():
         block_demand_df.to_csv(output_path)
         self.logger.info(f"Block demand results saved to {output_path}")
         
+        return block_demand
+
+    def calculate_queue_size_in_blocks(self, queue_sizes: Dict[str, int], overtime_results: Dict[str, Any]) -> Dict[str, int]:
+        '''Transform queue sizes from number of surgeries to number of blocks based on the distribution of surgeries per block.
+
+        Parameters:
+            queue_sizes (Dict[str, int]): Dictionary of queue sizes for each subspecialty.
+            overtime_results (Dict[str, Any]): Results from the overtime management module.
+        '''
+
+        block_demand = {}
+        for subspec, queue_size in queue_sizes.items():
+            if subspec in overtime_results:
+                queue_size = queue_sizes[subspec]
+                pmf_surgs = overtime_results[subspec]
+
+                if queue_size == 0:
+                    self.logger.info(f"Queue size is 0 for subspecialty {subspec}, setting block demand to 0.")
+                    block_demand[subspec] = 0
+                    continue
+
+                queue_size_blocks = self.find_blocks_for_q(pmf_surgs, queue_size, subspec)
+                block_demand[subspec] = queue_size_blocks
+                self.logger.info(f"Subspecialty: {subspec}, Queue size in blocks: {queue_size_blocks}")
+            else:
+                self.logger.warning(f"Subspecialty {subspec} not found in overtime results; skipping.")
+
         return block_demand
